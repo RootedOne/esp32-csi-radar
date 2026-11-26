@@ -1,0 +1,19 @@
+{
+  "duration_sec": 15.0,
+  "target_rate_hz": 100,
+  "chaos_enabled": true,
+  "total_frames_received": 158,
+  "dropped_sequence_gaps": 8,
+  "crc_errors": 0,
+  "corrupt_injected": 0,
+  "recovered_frames": 158,
+  "commands_sent": 13,
+  "acks_received": 12,
+  "initial_heap": 184320,
+  "latest_heap": 184320,
+  "heap_delta_bytes": 0,
+  "initial_rss_mb": 18.97,
+  "final_rss_mb": 19.0,
+  "rss_delta_mb": 0.03,
+  "status": "PASS"
+}

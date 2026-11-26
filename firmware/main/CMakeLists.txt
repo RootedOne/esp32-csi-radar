@@ -1,0 +1,23 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "nvs_config.c"
+        "csi_engine.c"
+        "cmd_handler.c"
+        "telemetry.c"
+        "wifi_manager.c"
+        "ping_trigger.c"
+        "transport_uart.c"
+        "transport_udp.c"
+    INCLUDE_DIRS
+        "."
+    REQUIRES
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_timer
+        driver
+        nvs_flash
+        lwip
+        freertos
+)

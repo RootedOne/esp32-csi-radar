@@ -1,0 +1,27 @@
+# Build artifacts & caches
+firmware/build/
+firmware/managed_components/
+firmware/sdkconfig
+firmware/sdkconfig.old
+macOS/.build/
+macOS/.swiftpm/
+
+# Python caches & test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Compiled local test & CLI binaries
+/main
+/tests/test_c_harness
+/tests/test_c_harness_bin
+/tools/verify_serial_live
+/tools/test_auto_gateway
+*.o
+*.dSYM/
+
+# macOS & IDE metadata
+.DS_Store
+*.xcuserdata
+xcuserdata/
+*.log
