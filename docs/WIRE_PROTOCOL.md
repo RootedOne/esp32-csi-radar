@@ -5,8 +5,8 @@
 | **Document Version** | 1.1.0 |
 | **Status** | Production Specification |
 | **Target Hardware** | ESP32-C6 RISC-V SoC (ESP-IDF v5.x) |
-| **Host Environment** | macOS 14+ (Sonoma / Sequoia) SwiftUI & Metal Engine |
-| **Supported Transports** | USB Serial (CDC-ACM / UART @ 921,600 baud) & Wi-Fi UDP (IPv4 Datagrams) |
+| **Host Environment** | macOS 14+ (Sonoma / Sequoia) SwiftUI Canvas & Accelerate DSP |
+| **Supported Transports** | USB-Serial-JTAG (CDC-ACM, configured @ 921,600 baud) & Wi-Fi UDP (IPv4 Datagrams) |
 | **Default Delimiter** | 0x00 (COBS framed for Serial) / Datagram Boundary (UDP) |
 | **CRC Standard** | CRC-16/CCITT-FALSE (Polynomial `0x1021`, Initial `0xFFFF`) |
 | **Byte Ordering** | Pure Little-Endian for all multi-byte fields |
@@ -39,12 +39,12 @@ flowchart LR
     subgraph Host ["macOS 14+ SwiftUI Radar Host"]
         direction TB
         STREAM_IN["COBS / UDP Stream Ingestion Pipeline"]
-        DSP_CORE["DSP Engine (Doppler FFT, Phase Unwrapping, MTI)"]
+        DSP_CORE["Tier 1 DSP Engine (Phase Sanitization, Resampling, PCA, IIR)"]
         UI_VIEW["SwiftUI Real-Time Presence & Radar Canvas"]
         CTRL_MGR["Control & Configuration Manager"]
     end
 
-    PING_TASK -->|"20 Hz - 100 Hz Probes (ICMP / UDP)"| GATEWAY
+    PING_TASK -->|"1 Hz - 100 Hz ICMP Echo Probes"| GATEWAY
     GATEWAY -->|"802.11 ACK / Response RF Multipath"| WIFI_PHY
     WIFI_PHY --> CSI_CB
     CSI_CB --> TX_ROUTER
@@ -72,11 +72,11 @@ flowchart LR
    - Acts as the RF responder: responding to Layer-2/Layer-3 traffic (ARP replies, ICMP Echo replies, UDP ACKs), generating the wireless multipath transmissions from which the ESP32-C6 extracts channel frequency responses.
 
 3. **macOS 14+ SwiftUI Application (Radar Host)**:
-   - High-performance desktop application built in Swift 5.9+ utilizing SwiftUI, Metal compute shaders, and Apple's `Network.framework`.
-   - Ingests incoming byte streams from USB Serial (via CDC-ACM virtual COM port or UART at 921,600 baud) and/or Wi-Fi UDP datagrams on port 5005.
+   - High-performance desktop application built in Swift 5.9+ utilizing SwiftUI Canvas rendering, Apple Accelerate (`vDSP`), and Apple's `Network.framework`.
+   - Ingests incoming byte streams from USB-Serial-JTAG (CDC-ACM configured at 921,600 baud) and/or Wi-Fi UDP datagrams on port 5005.
    - Decodes COBS frames, validates CRC-16 checksums, and feeds real-time I/Q matrices into the digital signal processing (DSP) pipeline.
-   - Computes Doppler spectrograms, subcarrier phase variance, moving target indication (MTI) filtering, and room breathing/vital sign indicators.
-   - Transmits control commands to tune trigger rates, hot-switch transport modes, set manual ping targets, and request telemetry.
+   - Computes L2-normalized subcarrier magnitudes, sanitized phase variance, PCA common-mode denoising, room presence/motion states, and breathing BPM indicators.
+   - Transmits control commands to tune trigger rates, hot-switch transport modes, set manual ping targets, configure NVS settings, and request telemetry.
 
 ---
 
@@ -86,8 +86,8 @@ The wire protocol provides unified packet serialization over two complementary t
 
 | Characteristic | USB Serial Transport | Wi-Fi UDP Transport |
 | :--- | :--- | :--- |
-| **Physical Interface** | Native USB-Serial-JTAG (CDC-ACM) or CP2102/CH340 UART | 2.4 GHz 802.11b/g/n/ax Wireless LAN |
-| **Baud Rate / Link Speed** | 921,600 baud (8N1: 8 data bits, no parity, 1 stop bit) | Up to 150 Mbps Wi-Fi link speed |
+| **Physical Interface** | Native USB-Serial-JTAG (CDC-ACM) | 2.4 GHz 802.11b/g/n/ax Wireless LAN |
+| **Baud Rate / Link Speed** | 921,600 baud host termios / `IOSSIOSPEED` (USB Full-Speed CDC) | Wi-Fi 802.11ax/n/g/b infrastructure link |
 | **Framing Layer** | COBS (Consistent Overhead Byte Stuffing) with `0x00` Delimiter | Direct raw datagrams (UDP Layer 4 boundary) |
 | **Packet Overhead** | $+1$ byte per 254 data bytes $+ 2$ delimiter bytes (`0x00`) | $0$ byte framing overhead; standard 8-byte UDP header |
 | **Primary Use Case** | Bench testing, zero-packet-loss logging, tethered setup | Untethered in-room deployment, flexible sensor placement |
@@ -96,7 +96,7 @@ The wire protocol provides unified packet serialization over two complementary t
 #### Hot-Switching Operational Modes (`SET_TRANSPORT`)
 The transport engine operates under three mutually accessible modes:
 - `0x01` (`TRANSPORT_USB`): Dispatches outgoing CSI data and Node Status telemetry exclusively over USB Serial. Wi-Fi UDP transmit sockets remain idle to conserve RF bandwidth and power.
-- `0x02` (`TRANSPORT_UDP`): Dispatches outgoing packets exclusively over Wi-Fi UDP datagrams directed to the host's IP and port 5005. USB Serial transmission is suspended (or limited to low-frequency ASCII diagnostic logging).
+- `0x02` (`TRANSPORT_UDP`): Dispatches outgoing CSI, telemetry, and log packets exclusively over Wi-Fi UDP datagrams to port 5005 (ACKs for commands received over USB are still sent back over USB).
 - `0x03` (`TRANSPORT_BOTH`): Concurrent dual-streaming mode. Every outgoing CSI frame and telemetry packet is replicated and delivered simultaneously to both the USB Serial COBS pipeline and the Wi-Fi UDP socket. This mode is critical during RF environment validation, wireless latency benchmarking, and automated regression testing.
 
 Hot-switching between modes is instantaneous and non-destructive. Upon receipt of a valid `SET_TRANSPORT` control packet, the ESP32 atomic transport selector updates immediately. Active Wi-Fi connections and USB CDC endpoints are never torn down or re-initialized.
@@ -105,7 +105,7 @@ Hot-switching between modes is instantaneous and non-destructive. Upon receipt o
 
 ### 1.3 CSI Trigger Mechanism & Active Ping Engine
 
-Passive Wi-Fi sniffing only receives packets during sporadic background network traffic or intermittent 802.11 beacon intervals (~10 Hz), which is insufficient for real-time Doppler radar and respiratory frequency analysis. To achieve a stable, deterministic CSI sampling cadence, the ESP32-C6 firmware employs an active probing architecture:
+Passive Wi-Fi sniffing only receives packets during sporadic background network traffic or intermittent 802.11 beacon intervals (~10 Hz), which is insufficient for real-time motion variance and respiratory frequency analysis. To achieve a stable, deterministic CSI sampling cadence, the ESP32-C6 firmware employs an active probing architecture:
 
 ```mermaid
 sequenceDiagram
@@ -118,7 +118,7 @@ sequenceDiagram
     participant TX as Transport Dispatcher
 
     loop Sampling Interval T = 1 / target_hz (e.g. 50 ms @ 20 Hz)
-        PT->>IP: Dispatch Probe Packet (ICMP Echo / UDP dummy) to Active Gateway IP
+        PT->>IP: Dispatch Probe Packet (ICMP Echo Req, ID 0xC510) to Active Target IP
         IP->>PHY: Transmit 802.11 Data Frame over RF
         PHY->>GW: 802.11 Transmit Frame (Airwaves)
         GW-->>PHY: 802.11 ACK / Response Frame (Multipath)
@@ -128,9 +128,9 @@ sequenceDiagram
     end
 ```
 
-- **Trigger Engine**: A FreeRTOS software timer or high-precision task delays at an interval of $T = \frac{1}{\text{target\_hz}}$ seconds.
+- **Trigger Engine**: An `esp_timer` periodic callback (`1,000,000 / target_hz` µs) wakes a FreeRTOS worker task (`ping_trigger_task`) via `xTaskNotifyGive`.
 - **Configurable Cadence**: The default rate is **20 Hz** (sufficient for human presence and coarse gait tracking with low channel utilization). The host can dynamically scale this up to **100 Hz** (for high-fidelity chest micro-displacement and vital sign monitoring) via the `SET_RATE` command.
-- **Probe Construction**: The probe is a minimal ICMP Echo Request or low-overhead UDP packet directed to the active target IP. The gateway Access Point immediately returns a physical 802.11 ACK and reply frame over the airwaves.
+- **Probe Construction**: The probe is a minimal raw ICMP Echo Request (`SOCK_RAW`, `IPPROTO_ICMP`, ID `0xC510`) directed to the active target IP. The gateway Access Point immediately returns a physical 802.11 ACK and ICMP Echo Reply over the airwaves (`recv()` drains replies to keep socket buffers empty).
 - **CSI Extraction**: The incoming 802.11 RF signal undergoes channel estimation on the ESP32-C6 baseband hardware. The ESP-IDF CSI hook (`esp_wifi_set_csi_rx_cb`) intercepts the frame, extracting the signed 8-bit In-phase ($I$) and Quadrature ($Q$) components for all active OFDM subcarriers.
 
 ---
@@ -365,7 +365,7 @@ $$\text{Total Packet Length} = 24 + 2N \text{ bytes}$$
 - **`packet_type`**: Fixed at `0x01` (`CSI_DATA`). Demultiplexes payload handling in host application.
 - **`version`**: Fixed at `0x01` for this protocol specification.
 - **`sequence_number`**: Increments by 1 for each captured CSI frame. Used by macOS DSP pipeline to detect packet loss, calculate jitter, and track buffer overflow drops. Wraps from $2^{32}-1$ to 0.
-- **`timestamp_us`**: Monotonically advancing hardware microsecond timestamp (`esp_timer_get_time()`). Independent of network NTP synchronization, providing microsecond-level Doppler phase reference.
+- **`timestamp_us`**: Monotonically advancing hardware microsecond timestamp (`esp_timer_get_time()`). Independent of network NTP synchronization, providing microsecond-level timing for uniform resampling and respiratory analysis.
 - **`rssi`**: Signed 8-bit integer representing AP signal strength in dBm (typically $-90$ dBm to $-20$ dBm).
 - **`channel`**: Primary operating Wi-Fi channel (1-14 in 2.4 GHz band).
 - **`csi_rate_hz`**: Real-time calculated rate of outgoing CSI frames over the preceding 1-second rolling window. Allows the host to verify trigger task performance.
@@ -399,7 +399,7 @@ From the raw signed 8-bit components, the macOS host DSP pipeline computes:
 
 ## 4. Control Commands (Mac -> ESP32) & Responses
 
-Control commands enable the macOS SwiftUI host application to configure the ESP32-C6 sensor node during active operation.
+Control commands enable the macOS SwiftUI host application to configure the ESP32-C6 sensor node during active operation (see Section 9 for v1.1 commands `0x06`–`0x0A` and `LOG_MSG` `0x05`).
 
 ### 4.1 Command Packet Format (Packet Type 0x02)
 
@@ -588,7 +588,7 @@ sequenceDiagram
     Note over MAC: Host detects online node & validates parameters
 
     loop Active CSI Probing (20 Hz)
-        ESP->>AP: ICMP Echo / UDP Probe
+        ESP->>AP: ICMP Echo Probe (ID 0xC510)
         AP-->>ESP: 802.11 ACK / Response
         Note over ESP: CSI Extracted via Hardware PHY
         ESP->>MAC: CSI_DATA (Seq=1001, Subcarriers=64, RSSI=-54dBm)
@@ -621,7 +621,7 @@ sequenceDiagram
     ESP->>MAC: CSI_DATA over Wi-Fi UDP Only
 ```
 
-#### 6.3.3 Control Command Handshake with Retransmission on Timeout
+#### 6.3.3 Control Command Handshake, CRC NACK & 3.0s Timeout
 ```mermaid
 sequenceDiagram
     autonumber
@@ -629,16 +629,16 @@ sequenceDiagram
     participant ESP as ESP32-C6 Node
 
     MAC->>ESP: COMMAND (Seq=301, ID=0x01 SET_RATE, Payload=50 Hz)
-    Note over ESP: Packet corrupted by line noise (CRC fails)
-    Note over ESP: Silently dropped OR NACK returned (STATUS_ERR_CRC)
-    
-    Note over MAC: Host starts 200ms ACK Timer
-    Note over MAC: ACK Timer expires without valid ACK (Timeout 1/3)
-    
-    MAC->>ESP: RETRY 1: COMMAND (Seq=301, ID=0x01 SET_RATE, Payload=50 Hz)
-    Note over ESP: CRC16 Valid -> Set Rate to 50 Hz
-    ESP-->>MAC: COMMAND_ACK (Seq=301, ID=0x01, Status=0x00 SUCCESS)
-    Note over MAC: ACK received -> Cancel Timer & Update UI
+    Note over ESP: Case A: CRC mismatch detected
+    ESP-->>MAC: COMMAND_ACK (Seq=301, ID=0x01, Status=STATUS_ERR_CRC)
+
+    Note over MAC: Case B: Host starts 3.0s CommandDispatcher ACK timer
+    Note over MAC: Timer expires without ACK -> Throws CommandDispatcherError.timeout
+    Note over MAC: Operator / UI displays transient error (auto-clears in 5s)
+    MAC->>ESP: COMMAND (Seq=302, ID=0x01 SET_RATE, Payload=50 Hz)
+    Note over ESP: CRC16 Valid -> Updates rate and saves to NVS
+    ESP-->>MAC: COMMAND_ACK (Seq=302, ID=0x01, Status=0x00 SUCCESS)
+    Note over MAC: ACK received on originating transport -> Clears pending banner
 ```
 
 #### 6.3.4 Dynamic Gateway Update on Wi-Fi Disconnect / AP Reconnect
@@ -679,7 +679,7 @@ sequenceDiagram
     PARSER->>PARSER: Check Magic: 0xC511 (Match)
     PARSER->>PARSER: Compute CRC16 over bytes [0..149]
     PARSER->>PARSER: Compare against received CRC16 (bytes [150..151])
-    PARSER->>DSP: CRC Matches! Ingest CSI Matrix into Doppler pipeline
+    PARSER->>DSP: CRC Matches! Ingest CSI Matrix into Tier 1 DSP pipeline
 ```
 
 ---
@@ -689,9 +689,9 @@ sequenceDiagram
 | Fault Condition | Detection Mechanism | Firmware Response | Host Recovery Action |
 | :--- | :--- | :--- | :--- |
 | **Stream Desynchronization** | Non-zero byte received while in `WAIT_DELIMITER` | Drops bytes until next `0x00` delimiter byte | Flushes circular buffer, resets COBS decoder state |
-| **CRC Mismatch** | `crc16_ccitt_false(buf, len) != rx_crc` | Discards packet, increments internal error stats | Drops frame, logs error; retransmits if pending command |
-| **Transport Queue Overflow** | FreeRTOS queue full on serial or UDP dispatch | Discards oldest frame, increments `dropped_frames` | Detects gap in `sequence_number`, alerts user of backpressure |
-| **Command Timeout** | No `COMMAND_ACK` received within 200 ms | N/A (Firmware processes when received) | Retransmits command up to 3 times with exponential backoff |
+| **CRC Mismatch** | `crc16_ccitt_false(buf, len) != rx_crc` | Sends `STATUS_ERR_CRC` ACK (cmds) or discards frame | Drops frame, increments `crcErrors`, and surfaces error |
+| **Transport Queue Overflow** | FreeRTOS queue full on serial or UDP dispatch | Discards oldest frame, increments `dropped_frames` | Detects `CSI_DATA` `sequence_number` gaps, updates loss % |
+| **Command Timeout** | No `COMMAND_ACK` received within 3.0 s | N/A (Firmware processes when received) | Cleans up pending continuation and throws `timeout` error |
 | **Wi-Fi Link Loss** | `WIFI_EVENT_STA_DISCONNECTED` event | Halts ping engine, attempts background auto-reconnect | Status telemetry reflects `actual_hz = 0`, shows disconnected banner |
 | **Subcarrier Count Mismatch** | `num_subcarriers` unexpected for current mode | N/A (Firmware packages actual hardware buffer) | Dynamically resizes DSP matrix buffer to prevent segfault |
 
@@ -862,9 +862,11 @@ This section provides bit-accurate test vectors verified through independent ref
 
 ---
 
-## 8. Reference Implementations
+## 8. Baseline v1.0.0 Reference Snippets
 
-### 8.1 C Header: `wire_protocol.h` (ESP-IDF v5.x)
+> **Note**: Sections 8.1–8.3 capture the minimal v1.0.0 reference layout (`0x01`–`0x04` packets, `0x01`–`0x05` commands). For the full production v1.1 implementation (including `0x05 LOG_MSG` and NVS commands `0x06`–`0x0A` documented in Section 9), see [`firmware/main/wire_protocol.h`](../firmware/main/wire_protocol.h) and [`macOS/CSIRadar/Protocol/`](../macOS/CSIRadar/Protocol/).
+
+### 8.1 C Header: `wire_protocol.h` (v1.0.0 Baseline)
 
 ```c
 /**
@@ -1394,7 +1396,7 @@ Production builds (`firmware/main/wire_protocol.h`, `firmware/main/cmd_handler.c
 ### 9.1 Additional Protocol Behaviors & Defaults
 - **Originating-Transport ACK Guarantee**: `cmd_handler_process_packet_from()` always transmits `COMMAND_ACK` (`0x04`) back over the **same interface** (`TRANSPORT_USB` or `TRANSPORT_UDP`) from which the command arrived. For `CMD_SET_TRANSPORT`, the ACK is flushed on the originating transport (followed by a 10 ms delay) *before* switching the atomic active TX mode.
 - **ACK Timeout**: `CommandDispatcher` uses a `3.0 s` ACK timeout (`timeoutSeconds`) so high-rate 100 Hz CSI streaming does not trigger spurious command timeouts.
-- **UDP Ports**: `PROTOCOL_DEFAULT_UDP_PORT` for socket binding and command listening defaults to `5005`, while the persisted NVS record (`csi_nvs_config_t`) initializes `DEFAULT_UDP_PORT = 5555` (`CMD_SET_UDP_PORT` updates the stored NVS configuration).
+- **UDP Ports**: `PROTOCOL_DEFAULT_UDP_PORT` (`5005`) is bound by `transport_udp_init()` and the command listener (`cmd_rx_task`). Outgoing UDP destination IP and port are updated automatically from incoming UDP commands (`transport_udp_set_host()`). Meanwhile, the NVS record (`csi_nvs_config_t`) initializes `DEFAULT_UDP_PORT = 5555` (`CMD_SET_UDP_PORT` persists `udp_port` in NVS without rebinding the live listener).
 - **USB-Serial-JTAG Atomic COBS Transmission**: Firmware wraps TX in a `16,384`-byte ring buffer protected by `s_uart_tx_mutex` and never writes half of a COBS frame.
 
 ### 9.2 Binary Log Message Packet Format (`Packet Type 0x05`, `LOG_MSG`)

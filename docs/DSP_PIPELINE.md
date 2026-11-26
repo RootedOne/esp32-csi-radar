@@ -80,12 +80,12 @@ Implemented in [`AutoCalibrator.swift`](../macOS/CSIRadar/DSP/AutoCalibrator.swi
 Implemented in [`PresenceDetector.swift`](../macOS/CSIRadar/DSP/PresenceDetector.swift).
 
 ### 4.1 Metrics & Amplitude-Phase Fusion
-Over the selected Top-K subcarriers:
+Over the selected Top-K subcarriers (weighted by amplitude-calibrated `subcarrierWeights` $w_k = 1 / (\sigma_k + 10^{-4})$, falling back to phase $\sigma_{\phi,k}$ if weights are unset):
 - **Short-Term Normalized Motion Variance (`motionWindowSize = 10`)**:
   $$\text{Var}_{\text{norm}} = \frac{\sum_k w_k \cdot \frac{\operatorname{Var}_W(x_k)}{\max(\sigma_k^2, 10^{-4})}}{\sum_k w_k}$$
 - **Static Baseline Centroid Shift (`occupancyWindowSize = 30`)**:
   - Amplitude: relative shift $|\bar{A}_k - \mu_k| / \mu_k$
-  - Phase: mean absolute shift $|\bar{\phi}_k - \mu_{\phi, k}|$
+  - Phase: mean absolute difference $|\bar{\phi}_k - \mu_{\phi, k}|$ in radians
 - **Composite Fusion**: When **Phase Fusion** is enabled (`phaseFusionWeight = 0.30`), composite metrics combine **70% amplitude** and **30% sanitized phase**, preserving sensitivity even if a stationary subject stands at an amplitude multipath null.
 
 ### 4.2 Schmitt-Trigger Hysteresis
@@ -113,8 +113,8 @@ Implemented in [`PCADenoiser.swift`](../macOS/CSIRadar/DSP/PCADenoiser.swift).
 - Maintains a rolling circular window (`windowDurationSec = 3.0 s`) over the Top-$K$ ($K = 20$) subcarriers.
 - Every ~0.5 s (`max(2, Int(0.5 * samplingRateHz))` frames), computes the mean-centered $K \times K$ sample covariance matrix and extracts the top 3 eigenvectors (`PC1`, `PC2`, `PC3`) via **deflated power iteration** with **Gram-Schmidt orthogonalization**.
 - **Temporal Continuity**: Each update seeds power iteration with the prior eigenvector (or max diagonal variance column on boot) and enforces positive inner-product sign alignment against the prior update ($\langle v_k, v_{k,\text{prev}} \rangle \ge 0$), preventing $180^\circ$ phase inversions across windows.
-- **Common-Mode Rejection**: Checks `PC1` against the uniform vector $\mathbf{u} = \frac{1}{\sqrt{K}}\mathbf{1}$: if $|\mathbf{v}_1 \cdot \mathbf{u}| \ge 0.70$ or $\ge 85\%$ of entries share the same sign, `PC1` is flagged as common-mode clock/AGC noise (`isCommonModePC1 = true`) and `PC2` (differential mode) is selected instead.
-- **Spectral SNR Utility**: `evaluateSpectralSNR(signal:fs:)` evaluates Hann-windowed respiratory band power ($0.15\text{--}0.50\text{ Hz}$) relative to out-of-band energy against a `6.0 dB` gate.
+- **Common-Mode Rejection**: Checks `PC1` against the uniform vector $\mathbf{u} = \frac{1}{\sqrt{K}}\mathbf{1}$: if $|\mathbf{v}_1 \cdot \mathbf{u}| \ge 0.70$ or $\ge 85\%$ of entries share the same sign, `PC1` is flagged as common-mode clock/AGC noise (`isCommonModePC1 = true`) and `PC2` (differential mode) is selected as `selected`.
+- **Spectral SNR Utility & Live Pipeline Wiring**: `evaluateSpectralSNR(signal:fs:)` evaluates Hann-windowed respiratory band power ($0.15\text{--}0.50\text{ Hz}$) relative to out-of-band energy against a `6.0 dB` gate. In live `RadarSweepViewModel.ingestFrame`, `PCADenoiser` runs alongside the pipeline on the Top-20 normalized subcarriers when **PCA Denoise** is enabled, while uniformly resampled multi-subcarrier amplitude vectors feed directly into `BreathingDetector`.
 
 ---
 
@@ -122,5 +122,7 @@ Implemented in [`PCADenoiser.swift`](../macOS/CSIRadar/DSP/PCADenoiser.swift).
 
 Implemented in [`BreathingDetector.swift`](../macOS/CSIRadar/DSP/BreathingDetector.swift).
 
-- **4-Pole Cascaded IIR Bandpass**: Two 2nd-order Butterworth high-pass biquads ($f_c = 0.15\text{ Hz}$ / $9\text{ BPM}$) cascaded with two 2nd-order Butterworth low-pass biquads ($f_c = 0.50\text{ Hz}$ / $30\text{ BPM}$), dynamically recalculated for active sample rate ($f_s \in [1, 100]\text{ Hz}$). Verified in tests for $> 20\text{ dB}$ attenuation of slow drift ($0.05\text{ Hz}$) and motion ($\ge 1.0\text{ Hz}$) at both `20 Hz` and `100 Hz`.
-- **Live Controls**: `ControlPanelView` provides instant runtime toggles for **Phase Fusion**, **PCA Denoise**, and **Adaptive Baseline** (all ON by default), allowing live A/B comparison against raw amplitude detection.
+- **Cascaded Butterworth IIR Bandpass**: Two 2nd-order Butterworth high-pass biquads ($f_c = 0.15\text{ Hz}$ / $9\text{ BPM}$, $Q \in \{0.5412, 1.3066\}$) cascaded with two 2nd-order Butterworth low-pass biquads ($f_c = 0.50\text{ Hz}$ / $30\text{ BPM}$), dynamically recalculated for active sample rate ($f_s \ge 5\text{ Hz}$). Verified for $> 20\text{ dB}$ attenuation of slow drift ($0.05\text{ Hz}$) and motion ($\ge 1.0\text{ Hz}$) at both `20 Hz` and `100 Hz`.
+- **Per-Subcarrier Filtering & Selection**: Subtracts an EMA DC baseline (`0.99 * mean + 0.01 * x`) per active subcarrier, bandpass-filters each carrier, scores carriers by rolling 60-sample filtered variance, and combines the Top `5` (`topSubcarriersCount`) into a variance-weighted composite waveform.
+- **Presence Gating & Spectral/Time-Domain Estimator**: Strictly requires `presenceState == .occupiedStatic` (outputs `0.0 BPM` and `0%` confidence during `.empty` or `.motionActive`). Once $\ge 4\text{ s}$ of samples exist, re-estimates at `5 Hz` over up to a `10 s` window: strips spikes with a 5-point `hampelFilter`, strides down toward `~20 Hz`, scans `0.15–0.50 Hz` (`0.005 Hz` step) requiring `maxPower > 1e-4` and `snrDb > 6.0 dB` against out-of-band frequencies, and boosts SNR-derived confidence (`30%–100%`) to $\ge 85\%$ when autocorrelation lag or zero-crossing frequency agrees.
+- **Live Controls**: `ControlPanelView` provides instant runtime toggles for **Phase Fusion**, **PCA Denoise**, and **Adaptive Baseline** (all ON by default).

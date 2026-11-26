@@ -62,20 +62,20 @@ flowchart LR
 - **Zero-Allocation CSI Capture (`csi_engine.c`)**: Captures `N = 64` complex `Int8` I/Q subcarriers in `wifi_csi_rx_cb`, queuing `152`-byte `CSI_DATA` frames (`0x01`) with hardware microsecond timestamps and configurable L-LTF / HT-LTF / STBC / LTF-merge filters (`CMD_SET_CSI_FILTERS`).
 - **Dual Hot-Switchable Transport (`transport_uart.c`, `transport_udp.c`)**:
   - **USB-Serial-JTAG**: COBS framing (`0x00` delimiters), `16 KB` TX ring buffer, mutex-serialized atomic frame emission (never emits partial COBS frames).
-  - **Wi-Fi UDP**: Non-blocking raw datagrams (`PROTOCOL_DEFAULT_UDP_PORT = 5005`, configurable NVS port default `5555`).
-  - **Modes**: `TRANSPORT_USB` (`0x01`), `TRANSPORT_UDP` (`0x02`), and concurrent `TRANSPORT_BOTH` (`0x03`).
-- **Persistent NVS Runtime Configuration (`nvs_config.c`)**: Stores Wi-Fi SSID/password, rate, probe IP, transport mode, UDP port, and CSI filter flags under NVS namespace `"csi_cfg"`, queryable live via `CMD_GET_CONFIG` (`111`-byte payload) and resettable via `CMD_FACTORY_RESET`.
+  - **Wi-Fi UDP**: Non-blocking raw datagrams (`PROTOCOL_DEFAULT_UDP_PORT = 5005` for live socket/command binding; NVS stores configurable `DEFAULT_UDP_PORT = 5555`).
+  - **Modes**: `TRANSPORT_USB` (`0x01`), `TRANSPORT_UDP` (`0x02`), and concurrent `TRANSPORT_BOTH` (`0x03`). `COMMAND_ACK` always replies over the originating transport before switching modes.
+- **Persistent NVS Runtime Configuration (`nvs_config.c`)**: Stores Wi-Fi SSID/password (supports WPA2/WPA3 and open APs), rate, probe IP, transport mode, UDP port, and CSI filter flags under NVS namespace `"csi_cfg"`, queryable live via `CMD_GET_CONFIG` (`111`-byte payload) and resettable via `CMD_FACTORY_RESET`.
 - **Non-Blocking Binary Log Streaming (`app_main.c`)**: Routes `ESP_LOG*` output into `0x05` (`LOG_MSG`) frames without starving CSI data transmission.
 
 ### macOS Host Application & DSP (`macOS/`)
 - **Tier 1 Signal-Processing Pipeline** ([`docs/DSP_PIPELINE.md`](docs/DSP_PIPELINE.md)):
   - **HT20 Masking & AGC Normalization (`SubcarrierFilter`)**: Strips 8 guard/DC carriers (`-32..-29`, `0`, `29..31`), leaving 56 active carriers, and applies per-frame $L_2$ unit-vector amplitude normalization via `Accelerate` (`vDSP`) to remove hardware AGC jumps.
   - **CFO/SFO Linear Phase Sanitization (`SubcarrierFilter`)**: Sequentially unwraps $2\pi$ phase discontinuities across the 56 active subcarriers and removes linear phase slope and mean offset ($\hat{\phi}[k] = \phi[k] - a m_k - b$).
-  - **Uniform Timestamp Resampling (`UniformResampler`)**: Maps jittery arrival timestamps (`UInt32` wrap-safe `tNow &- tPrev`) onto an exact uniform grid (`20`/`50`/`100 Hz`) with a `500 ms` dropout guard and live rolling jitter estimation.
+  - **Uniform Timestamp Resampling (`UniformResampler`)**: Maps jittery arrival timestamps (`UInt32` wrap-safe `tNow &- tPrev`) onto an exact uniform grid dynamically matching `frame.csiRateHz` (`20`/`50`/`100 Hz`) with a `500 ms` dropout guard and live rolling jitter estimation.
   - **Auto-Calibration & Top-K Subcarrier Selection (`AutoCalibrator`)**: Accumulates `200` empty-room frames for amplitude and phase baselines ($\mu_k, \sigma_k, \text{NF}_k$) and ranks the Top-20 most stable subcarriers by inverse noise floor $1 / (\sigma_k + \epsilon)$.
   - **Hybrid Presence & Slow-Drift Adaptive Baseline (`PresenceDetector`)**: Fuses amplitude and sanitized phase variance/shift (`70%` amplitude + `30%` phase) with Schmitt-trigger hysteresis, dwell holds, a strict `sigmaFloor = 0.005`, and a gated empty-room slow-drift EMA ($\sim 20\text{ s}$ time constant, frozen during `.occupiedStatic` and `.motionActive`).
-  - **Sliding-Window PCA Denoising (`PCADenoiser`)**: Deflated power iteration + Gram-Schmidt orthogonalization updates top 3 eigenvectors (`PC1`–`PC3`) every ~0.5s with temporal sign continuity, rejecting uniform common-mode artifacts on `PC1`.
-  - **Respiratory Estimation (`BreathingDetector`)**: 4-pole cascaded Butterworth IIR bandpass (`0.15–0.50 Hz` / `9–30 BPM`) with spectral SNR gating.
+  - **Sliding-Window PCA Denoising (`PCADenoiser`)**: Runs alongside live ingestion (when enabled) on the Top-20 normalized subcarriers, using deflated power iteration + Gram-Schmidt orthogonalization every ~0.5s with temporal sign continuity to flag uniform common-mode artifacts on `PC1` and isolate differential energy on `PC2`.
+  - **Respiratory Estimation (`BreathingDetector`)**: Cascaded 4th-order Butterworth HPF/LPF IIR bandpass (`0.15–0.50 Hz` / `9–30 BPM`) over variance-ranked top-5 resampled subcarriers, strictly gated to `.occupiedStatic`, with Hampel spike rejection, discrete spectral SNR gating (`> 6.0 dB`), and autocorrelation/zero-crossing confidence scoring.
 - **60 FPS SwiftUI Command Center**:
   - **Radar Sweep PPI (`RadarSweepView`)**: Circular polar sweep with `120°` exponential phosphor decay trail and motion blips.
   - **Live 64-OFDM Spectrum (`SubcarrierAmplitudeGraphView`)**: Color-coded active/pilot/null carriers with shaded $\mu_k \pm 2\sigma_k$ envelope.
@@ -120,7 +120,7 @@ flowchart LR
 │   │   └── Views/                      # DashboardView, RadarSweepView, ControlPanelView, FirmwareDrawerView, etc.
 │   └── CSIRadarTests/                  # 76 Swift Testing tests across 8 suites
 ├── plans/csi-radar/v1/                 # 4-phase engineering plan, tasks & review checklists
-├── tests/                              # Python pytest & Golden Vector suites + mock IDF harness
+├── tests/                              # Active Python pytest + Golden Vector suites & legacy Phase 1 mock-IDF C harness
 └── tools/                              # Mock simulator, PCAP replay, soak/chaos & live verifiers
 ```
 
@@ -198,7 +198,7 @@ cd macOS
 swift test -c release --filter testTier1Pipeline100HzBenchmark
 ```
 
-*Measured on Apple Silicon (`arm64e-apple-macos14.0`, release build): 1,000 frames processed in **0.023 s** (**0.0234 ms/frame**, **42,792 frames/sec**).*
+*Measured on Apple Silicon (`arm64e-apple-macos14.0`, release build): 1,000 frames processed in **0.004 s** (**0.0041 ms/frame**, **245,460 frames/sec**), within the `< 2.0 ms/frame` real-time budget.*
 
 ### Python Protocol, Simulator & Performance Tests
 
